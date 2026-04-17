@@ -26,6 +26,7 @@ class NavisApp {
                 };
 
                 this.isRecording = false;
+                this.continuousListening = false;
                 this.recognition = null;
                 this.ttsEnabled = true;
                 this.isProcessing = false;
@@ -83,21 +84,38 @@ class NavisApp {
                                 .map(r => r[0].transcript).join('');
                         this.els.userInput.value = transcript;
                         this.autoResize();
-                        if (e.results[0].isFinal) {
+                        if (e.results[0] && e.results[0].isFinal) {
                                 this.stopRecording();
-                                this.sendMessage();
+                                // Add a very short delay to allow UI to update
+                                setTimeout(() => this.sendMessage(), 50);
                         }
                 };
                 this.recognition.onerror = (e) => {
                         console.error('Speech error:', e.error);
                         this.stopRecording();
-                        if (e.error === 'not-allowed') this.toast('Microphone access denied', 'error');
+                        if (e.error === 'not-allowed') {
+                                this.continuousListening = false;
+                                this.toast('Microphone access denied', 'error');
+                        }
+                        // Stop continuous if we hit a serious error like no speech matches multiple times? 
+                        // Actually 'no-speech' happens when silent. In continuous mode we just let it restart.
                 };
-                this.recognition.onend = () => this.stopRecording();
+                this.recognition.onend = () => {
+                        this.stopRecording();
+                        // Auto-restart if continuous mode is ON, and bot is not busy
+                        if (this.continuousListening && !this.isProcessing && !this.isSpeaking) {
+                                setTimeout(() => {
+                                        if (this.continuousListening && !this.isProcessing && !this.isSpeaking && !this.isRecording) {
+                                                this.startRecording();
+                                        }
+                                }, 150);
+                        }
+                };
         }
 
         startRecording() {
                 if (!this.recognition) { this.toast('Voice not supported in this browser', 'error'); return; }
+                if (this.isRecording) return;
                 this.isRecording = true;
                 this.els.voiceBtn.classList.add('recording');
                 this.els.userInput.placeholder = 'Listening...';
@@ -105,10 +123,24 @@ class NavisApp {
         }
 
         stopRecording() {
+                if (!this.isRecording) return;
                 this.isRecording = false;
                 this.els.voiceBtn.classList.remove('recording');
                 this.els.userInput.placeholder = 'Ask Navis anything...';
                 try { this.recognition.stop(); } catch (e) { }
+        }
+
+        /* ── Servo Mouth Sync ────────────────────────────────── */
+        /**
+         * Notifies the Python backend to open (state=1) or close (state=0)
+         * the ESP32 mouth servo. Called at TTS start and TTS end.
+         */
+        setMouthState(state) {
+                fetch('/api/mouth', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ state }),
+                }).catch(() => { /* silently ignore if server is down */ });
         }
 
         /* ── Text-to-Speech (always on, cross-platform) ────── */
@@ -156,6 +188,7 @@ class NavisApp {
                 this.isSpeaking = true;
                 this.speechStopped = false;
                 this.showStopBtn();
+                this.setMouthState(1);  // ← Signal ESP32: mouth OPEN
 
                 const utt = new SpeechSynthesisUtterance(clean);
                 utt.rate = 0.95;
@@ -235,7 +268,17 @@ class NavisApp {
 
         onSpeechDone() {
                 this.isSpeaking = false;
-                if (!this.isProcessing) this.showSendBtn();
+                this.setMouthState(0);  // ← Signal ESP32: mouth CLOSE
+                if (!this.isProcessing) {
+                        this.showSendBtn();
+                        if (this.continuousListening) {
+                                setTimeout(() => {
+                                        if (this.continuousListening && !this.isProcessing && !this.isSpeaking && !this.isRecording) {
+                                                this.startRecording();
+                                        }
+                                }, 500); // 500ms delay to clear audio buffer
+                        }
+                }
         }
 
         showStopBtn() {
@@ -264,7 +307,15 @@ class NavisApp {
 
                 // Voice
                 this.els.voiceBtn.addEventListener('click', () => {
-                        this.isRecording ? this.stopRecording() : this.startRecording();
+                        if (this.continuousListening) {
+                                this.continuousListening = false;
+                                this.stopRecording();
+                                this.toast('Continuous listening OFF', 'info');
+                        } else {
+                                this.continuousListening = true;
+                                this.startRecording();
+                                this.toast('Continuous listening ON', 'success');
+                        }
                 });
 
                 // TTS toggle
@@ -367,6 +418,7 @@ class NavisApp {
                 // 2. Mark speech as stopped (prevents chunked speech from continuing)
                 this.isSpeaking = false;
                 this.speechStopped = true;
+                this.setMouthState(0);  // ← Signal ESP32: mouth CLOSE (user aborted)
 
                 // 3. Force-stop text-to-speech (multiple attempts for Safari/iOS reliability)
                 if (window.speechSynthesis) {
@@ -394,6 +446,14 @@ class NavisApp {
 
                 this.isProcessing = false;
                 this.showSendBtn();
+
+                if (this.continuousListening) {
+                        setTimeout(() => {
+                                if (this.continuousListening && !this.isProcessing && !this.isSpeaking && !this.isRecording) {
+                                        this.startRecording();
+                                }
+                        }, 500);
+                }
         }
 
         addMessage(text, sender, sourceTag = '') {

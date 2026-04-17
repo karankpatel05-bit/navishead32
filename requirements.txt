@@ -3,3 +3,6 @@ groq
 python-dotenv
 gunicorn
 psycopg2-binary
+
+opencv-python
+mediapipe==0.10.9
